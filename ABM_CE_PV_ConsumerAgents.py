@@ -110,6 +110,8 @@ class Consumers(Agent):
         self.number_product_landfilled = 0
         self.number_product_hoarded = 0
         self.number_product_hoarded_hazardous = 0
+        # "hazardous" or "universal_waste" while regulated stock is held, else None.
+        self.regulated_stock_class = None
         self.number_new_prod_repaired = 0
         self.number_new_prod_sold = 0
         self.number_new_prod_recycled = 0
@@ -126,7 +128,7 @@ class Consumers(Agent):
         max_storage = self.model.config.product.max_storage
         self.max_storage = np.random.triangular(max_storage[0], max_storage[2],
                                                 max_storage[1]) # this is in years
-        self.max_storage_hazardous_days = self.max_storage * get_number_of_days_in_timestep(self.model.timestep)  # Default value in days, will be set later based on generator size
+        self.max_storage_hazardous_days = self.max_storage * 365  # years -> days; policy overrides per generator size
         self.max_storage_universal_waste_days = 365  # 1 year for universal waste
         self.max_storage_hazardous_kg = None  # Will be set later based on generator size
         self.number_product_new = 0
@@ -915,8 +917,10 @@ class Consumers(Agent):
                                                               used_eol_vol)
             self.waste_kg_current_step[eol_pathway] = (new_eol_vol +
                                                          used_eol_vol)
-            if self.hazardous:
+            if self.hazardous or self.universal_waste:
                 self.number_product_hoarded_hazardous += managed_waste
+                self.regulated_stock_class = (
+                    "hazardous" if self.hazardous else "universal_waste")
 
     def update_yearly_recycled_waste(self, installer):
         """
@@ -978,29 +982,46 @@ class Consumers(Agent):
         Decision to handle waste in one of the end of life pathway (except
         storage) after products have been stored.
         """
-        if self.purchase_choice == "new":
+        # Purchase choice is unrelated to storage; always log the EoL pathway.
+        # if self.purchase_choice == "new":
+        #     self.product_years_storage.append(self.EoL_pathway)
+        # elif self.purchase_choice == "used":
+        #     self.product_years_storage.append("hoard")
+        # At clock 0 EoL_pathway is the sampled initial choice, not a completed storage step.
+        if self.model.clock > 0:
             self.product_years_storage.append(self.EoL_pathway)
-        elif self.purchase_choice == "used":
-            self.product_years_storage.append("hoard")
         count = 0
         max_storage_period = self.max_storage * self.model.timestep.value
         for i in range(len(self.product_years_storage)):
             if self.product_years_storage[i] == "hoard":
                 count += 1
-            elif count <= max_storage_period:
+            elif count < max_storage_period:
                 count = 0
-        if count > max_storage_period:
+        # Release on reaching the limit, not one step after.
+        if count > 0 and count >= max_storage_period:
             self.product_years_storage = []
             self.product_storage_to_other = self.number_product_hoarded
             self.number_product_hoarded = 0
             self.number_used_prod_hoarded = 0
             self.number_new_prod_hoarded = 0
+            # The regulated stock is a subset of the released stock.
+            self.number_product_hoarded_hazardous = 0
+            self.regulated_stock_class = None
+            self.product_years_storage_hazardous = []
             limited_paths["hoard"] = False
 
         self.update_product_storage_hazardous() 
         if self.is_hazardous_waste_storage_limit_exceeded() or \
            self.is_universal_waste_storage_limit_exceeded():
+            # Release only the regulated part of the stock.
+            released = self.number_product_hoarded_hazardous
+            self.product_storage_to_other += released
+            self.number_product_hoarded = max(
+                0, self.number_product_hoarded - released)
+            self.number_new_prod_hoarded = max(
+                0, self.number_new_prod_hoarded - released * 1000)
             self.number_product_hoarded_hazardous = 0
+            self.regulated_stock_class = None
             self.product_years_storage_hazardous = []
             limited_paths["hoard"] = False
 
@@ -1008,7 +1029,11 @@ class Consumers(Agent):
         """
         Update the storage of hazardous products based on the EOL choice.
         """
-        if self.hazardous or self.universal_waste:
+        if self.model.clock == 0:
+            return
+        # Held regulated stock stays under the rules even if this step's waste is not regulated.
+        if self.hazardous or self.universal_waste or \
+                self.number_product_hoarded_hazardous > 0:
             self.product_years_storage_hazardous.append(self.EoL_pathway)
         else:
             self.product_years_storage_hazardous.append("na")
@@ -1027,9 +1052,9 @@ class Consumers(Agent):
         for eol in self.product_years_storage_hazardous:
             if eol == "hoard":
                 count += 1
-            elif count <= max_storage_period:
+            elif count < max_storage_period:
                 count = 0
-        return count > max_storage_period
+        return count > 0 and count >= max_storage_period
 
     def is_hazardous_waste_storage_limit_exceeded(self):
         """
@@ -1038,20 +1063,19 @@ class Consumers(Agent):
         storage period defined in the model.
         returns True if the limit is exceeded, False otherwise.
         """
-        if self.hazardous:
+        if self.hazardous or self.regulated_stock_class == "hazardous":
             if self._is_time_based_storage_limit_exceeded(self.max_storage_hazardous_days):
                 return True
             if self.max_storage_hazardous_kg is not None:
                 # number_product_hoarded_hazardous is cumulative; convert tons → kg.
                 total_mass_stored_kg: float = self.number_product_hoarded_hazardous * 1000
-                # avg kg/month over simulation so far; compare against monthly limit.
-                total_mass_stored_month: float = (
-                    total_mass_stored_kg / self.number_of_months
-                    if self.number_of_months > 0
-                    else total_mass_stored_kg  # step 0: no months elapsed yet, treat full stored mass as one month's worth
-                )
-                if total_mass_stored_month > self.max_storage_hazardous_kg:
-                    return True
+                history = self.product_years_storage_hazardous
+                if "hoard" in history:
+                    steps_stored: int = len(history) - history.index("hoard")
+                    months_stored: float = steps_stored * 12 / self.model.timestep.value
+                    # Avg kg/month since the stock started building; compare against monthly limit.
+                    if total_mass_stored_kg / months_stored > self.max_storage_hazardous_kg:
+                        return True
         return False
     
     def is_universal_waste_storage_limit_exceeded(self):
@@ -1061,7 +1085,7 @@ class Consumers(Agent):
         storage period defined in the model.
         returns True if the limit is exceeded, False otherwise.
         """
-        if self.universal_waste:
+        if self.universal_waste or self.regulated_stock_class == "universal_waste":
             return self._is_time_based_storage_limit_exceeded(self.max_storage_universal_waste_days)
         return False
             
@@ -1317,14 +1341,6 @@ class Consumers(Agent):
         else:
             return self.landfill_transp_cost
         
-    @property
-    def number_of_months(self):
-        """
-        Calculate the number of months since the start of the simulation.
-        """
-        return (self.model.current_date.year - 2020) * 12 + \
-               self.model.current_date.month - 1
-
     def update_perceived_behavioral_control(self):
         """
         Update perceived behavioral control costs for end-of-life pathways
@@ -1497,8 +1513,9 @@ class Consumers(Agent):
         :param universal_waste_thresholds: A dictionary mapping generator sizes to their thresholds.
         """
         if self.universal_waste:
-            if universal_waste_thresholds[self.generator_size].max_storage_days is not None:
-                self.max_storage_hazardous_days = universal_waste_thresholds[self.generator_size].max_storage_days
+            days = universal_waste_thresholds[self.generator_size].max_storage_days
+            if days is not None:
+                self.max_storage_universal_waste_days = days
             
     def hazardous_waste_management(self):
         """
@@ -1538,6 +1555,10 @@ class Consumers(Agent):
                     # If the product is hazardous, set the hazardous flag to True
                     self.hazardous = True
                     self.universal_waste = False
+            else:
+                # A negative draw must clear flags set by an earlier positive draw.
+                self.hazardous = False
+                self.universal_waste = False
             # If the waste is hazardous, update the generator size based on the thresholds
             self.update_generator_size(agent.thresholds)
             self.update_hazardous_storage_limits(agent.thresholds)
@@ -1550,10 +1571,13 @@ class Consumers(Agent):
         :param regulator_thresholds: A dictionary mapping generator sizes to their thresholds.
         """
         if self.hazardous:
-            if regulator_thresholds[self.generator_size].max_storage_days is not None:
-                self.max_storage_hazardous_days = regulator_thresholds[self.generator_size].max_storage_days
-            if regulator_thresholds[self.generator_size].max_storage_kg is not None:
-                self.max_storage_hazardous_kg = regulator_thresholds[self.generator_size].max_storage_kg
+            threshold = regulator_thresholds[self.generator_size]
+            # Generator size can change, so reset to default/no limit when the policy has none.
+            self.max_storage_hazardous_days = (
+                threshold.max_storage_days
+                if threshold.max_storage_days is not None
+                else self.max_storage * 365)
+            self.max_storage_hazardous_kg = threshold.max_storage_kg
 
     def _assign_closest_recycler(self, distance_df: pd.DataFrame,
                                  base_node_id: int) -> int:
@@ -1826,6 +1850,11 @@ def report_output_consumer(agent: Consumers, field: str) -> any:
         return agent.waste_kg_current_step.get("landfill", 0)
     elif field == "hoard_kg":
         return agent.waste_kg_current_step.get("hoard", 0)
+    elif field == "released_kg":
+        # Already included in the pathway column chosen that step.
+        return agent.product_storage_to_other * 1000
+    elif field == "hoard_stock_kg":
+        return agent.number_product_hoarded * 1000
     elif field == "total_waste_ton":
         return agent.tot_prod_EoL
     elif field == "total_waste_m2":
