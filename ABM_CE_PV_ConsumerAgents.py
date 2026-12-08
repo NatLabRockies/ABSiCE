@@ -110,6 +110,8 @@ class Consumers(Agent):
         self.number_product_landfilled = 0
         self.number_product_hoarded = 0
         self.number_product_hoarded_hazardous = 0
+        # "hazardous" or "universal_waste" while regulated stock is held, else None.
+        self.regulated_stock_class = None
         self.number_new_prod_repaired = 0
         self.number_new_prod_sold = 0
         self.number_new_prod_recycled = 0
@@ -917,6 +919,8 @@ class Consumers(Agent):
                                                          used_eol_vol)
             if self.hazardous or self.universal_waste:
                 self.number_product_hoarded_hazardous += managed_waste
+                self.regulated_stock_class = (
+                    "hazardous" if self.hazardous else "universal_waste")
 
     def update_yearly_recycled_waste(self, installer):
         """
@@ -983,7 +987,9 @@ class Consumers(Agent):
         #     self.product_years_storage.append(self.EoL_pathway)
         # elif self.purchase_choice == "used":
         #     self.product_years_storage.append("hoard")
-        self.product_years_storage.append(self.EoL_pathway)
+        # At clock 0 EoL_pathway is the sampled initial choice, not a completed storage step.
+        if self.model.clock > 0:
+            self.product_years_storage.append(self.EoL_pathway)
         count = 0
         max_storage_period = self.max_storage * self.model.timestep.value
         for i in range(len(self.product_years_storage)):
@@ -1000,6 +1006,7 @@ class Consumers(Agent):
             self.number_new_prod_hoarded = 0
             # The regulated stock is a subset of the released stock.
             self.number_product_hoarded_hazardous = 0
+            self.regulated_stock_class = None
             self.product_years_storage_hazardous = []
             limited_paths["hoard"] = False
 
@@ -1014,6 +1021,7 @@ class Consumers(Agent):
             self.number_new_prod_hoarded = max(
                 0, self.number_new_prod_hoarded - released * 1000)
             self.number_product_hoarded_hazardous = 0
+            self.regulated_stock_class = None
             self.product_years_storage_hazardous = []
             limited_paths["hoard"] = False
 
@@ -1021,7 +1029,11 @@ class Consumers(Agent):
         """
         Update the storage of hazardous products based on the EOL choice.
         """
-        if self.hazardous or self.universal_waste:
+        if self.model.clock == 0:
+            return
+        # Held regulated stock stays under the rules even if this step's waste is not regulated.
+        if self.hazardous or self.universal_waste or \
+                self.number_product_hoarded_hazardous > 0:
             self.product_years_storage_hazardous.append(self.EoL_pathway)
         else:
             self.product_years_storage_hazardous.append("na")
@@ -1051,7 +1063,7 @@ class Consumers(Agent):
         storage period defined in the model.
         returns True if the limit is exceeded, False otherwise.
         """
-        if self.hazardous:
+        if self.hazardous or self.regulated_stock_class == "hazardous":
             if self._is_time_based_storage_limit_exceeded(self.max_storage_hazardous_days):
                 return True
             if self.max_storage_hazardous_kg is not None:
@@ -1073,7 +1085,7 @@ class Consumers(Agent):
         storage period defined in the model.
         returns True if the limit is exceeded, False otherwise.
         """
-        if self.universal_waste:
+        if self.universal_waste or self.regulated_stock_class == "universal_waste":
             return self._is_time_based_storage_limit_exceeded(self.max_storage_universal_waste_days)
         return False
             
@@ -1543,6 +1555,10 @@ class Consumers(Agent):
                     # If the product is hazardous, set the hazardous flag to True
                     self.hazardous = True
                     self.universal_waste = False
+            else:
+                # A negative draw must clear flags set by an earlier positive draw.
+                self.hazardous = False
+                self.universal_waste = False
             # If the waste is hazardous, update the generator size based on the thresholds
             self.update_generator_size(agent.thresholds)
             self.update_hazardous_storage_limits(agent.thresholds)
