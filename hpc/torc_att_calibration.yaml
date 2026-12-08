@@ -31,22 +31,28 @@ description: >
   uses a matching settings file and results folder under results/att_calibration/.
 project: ABSiCE
 
-# ── Resource requirements per job ─────────────────────────────────────────────
+# -- Slurm mode: A single worker manages the allocation, all nodes are reserved throughout the workflow.
+execution_config:
+  mode: slurm
+
+# ── Resource  requirements per job ─────────────────────────────────────────────
 resource_requirements:
   - name: scenario
-    num_cpus: 4
+    # Keep --workers <= num_cpus and leave node-level memory headroom.
+    # num_cpus and memory determine how many jobs will share one node.
+    num_cpus: 32
     num_gpus: 0
     num_nodes: 1
-    memory: 64g
+    memory: 164g
     runtime: PT8H
 
 slurm_schedulers:
   - name: cpu_nodes
     account: pvabm
-    partition: standard
+    partition: long
     nodes: 4
-    walltime: "48:00:00"
-    extra: "--mail-user=<YOUR_EMAIL> --mail-type=BEGIN,END,FAIL"
+    walltime: "240:00:00"
+    extra: "--mail-user=<pghosh@nlr.gov> --mail-type=BEGIN,END,FAIL"
 
 actions:
   - trigger_type: on_workflow_start
@@ -63,11 +69,11 @@ jobs:
   # cannot omit a flag per swept rtn value.
   - name: att_calib_{condition}_rtn{rtn}_m{att_mean:.2f}
     command: >-
-      module load conda &&
-      conda activate <CONDA_ENV_PATH> &&
+      module load anaconda3 &&
+      conda activate /projects/pvabm/pghosh/pv_abm &&
       python hpc/run_single_scenario.py
       --landfill-set all_landfills
-      --cost-rate 1.322751322751323
+      --cost-rate 1
       --cost-component recycling
       --rtn {rtn}
       --settings-file hpc/run_settings_{condition}.yaml
@@ -76,6 +82,7 @@ jobs:
       --att-std 0.1
       --n-runs 100
       --n-steps 11
+      --workers 4
       --results-base results/att_calibration/{condition}
     resource_requirements: scenario
     scheduler: cpu_nodes
@@ -83,8 +90,8 @@ jobs:
     # Example conditions; replace these names and create one matching settings
     # file for each. Six attitude values × two conditions make 12 jobs.
     parameters:
-      att_mean: "[0.60,0.61,0.62,0.63,0.64,0.65]"
-      condition: "['scenario_a','scenario_b']"
+      att_mean: "[0.56,0.57,0.58,0.59,0.60,0.61,0.62,0.63,0.64,0.65]"
+      condition: "['hazard_off','hazard_on']"
       rtn: "['false']"
     parameter_mode: product
 

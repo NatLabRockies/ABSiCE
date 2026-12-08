@@ -110,6 +110,8 @@ def _collect_results(results_base: Path) -> pd.DataFrame:
 
         for csv_path in consumer_csvs:
             run_idx: int
+            # show progress bar showing how many CSVs have been processed
+            print(f"Progress: {consumer_csvs.index(csv_path) + 1} of {len(consumer_csvs)}", flush=True)
             try:
                 run_idx = int(
                     Path(csv_path).stem.split("Results_agents_consumers_run_")[-1]

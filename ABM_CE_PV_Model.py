@@ -1039,8 +1039,8 @@ class ABM_CE_PV(Model):
             pvice_mat_factor_copy['total_massperm2'].iloc[0]
         # NOTE: old PV ICE results — used only for product_average_wght baseline;
         # waste EOL values come from pvice_waste_eol_df (consolidated metric-ton file)
-        all_data_out_pca = pd.read_csv(
-            "all_pca_dataOut_95-by-35.Adv.csv", index_col=0)
+        # Use the in-memory frame: re-reading the shared CSV races with other runs.
+        all_data_out_pca = all_pca_df_out
         columns_to_expand = ['Yearly_Sum_Power_atEOL', 'Yearly_Sum_Area_atEOL']
         all_data_out_pca = transform_pca_timeseries_timestep(all_data_out_pca, self.timestep, filtered_columns=columns_to_expand)
         all_data_out_pca = all_data_out_pca.groupby(

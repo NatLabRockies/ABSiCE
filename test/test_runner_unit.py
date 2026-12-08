@@ -8,6 +8,7 @@ import pytest
 import math
 
 from absice.runner import (
+    _run_outputs_are_complete,
     _execute_and_save,
     _make_output_path,
     _resolve_paths,
@@ -109,6 +110,9 @@ def test_execute_and_save_runs_expected_steps(
     mock_model.datacollector.get_model_vars_dataframe.return_value = (
         results_dataframe
     )
+    mock_model.datacollector.get_agenttype_vars_dataframe.return_value = (
+        pd.DataFrame({"Agent": [1, 2]})
+    )
 
     with patch(
         "absice.runner.ABM_CE_PV",
@@ -127,6 +131,8 @@ def test_execute_and_save_runs_expected_steps(
 
     assert mock_model.step.call_count == 3
     assert output_path.exists()
+    assert output_path.with_suffix(".complete").exists()
+    assert not output_path.with_suffix(".inprogress").exists()
 
     saved_results = pd.read_csv(
         output_path,
@@ -137,6 +143,87 @@ def test_execute_and_save_runs_expected_steps(
         saved_results,
         results_dataframe,
     )
+
+
+def test_run_outputs_are_complete_requires_both_valid_csvs(
+    tmp_path: Path,
+) -> None:
+    """Both output files must parse and the model CSV must have all steps."""
+    model_path = tmp_path / "Results_model_run_0.csv"
+    consumer_path = tmp_path / "Results_agents_consumers_run_0.csv"
+    model_path.write_text("step,value\n0,1\n1,2\n", encoding="utf-8")
+    consumer_path.write_text("agent,value\na,1\n", encoding="utf-8")
+
+    assert _run_outputs_are_complete(model_path, expected_model_rows=2)
+    assert model_path.with_suffix(".complete").exists()
+
+    consumer_path.write_text('agent,value\n"unterminated', encoding="utf-8")
+    model_path.with_suffix(".complete").unlink()
+    assert not _run_outputs_are_complete(model_path, expected_model_rows=2)
+
+
+def test_run_batch_skips_completed_ids_and_submits_only_missing(
+    tmp_path: Path,
+) -> None:
+    """Only missing or incomplete run IDs are sent to the process pool."""
+    config_path = tmp_path / "scenario.yaml"
+    config = SimulationConfig()
+    config.run.last_step = 2
+    config.to_yaml(config_path)
+
+    scenario_dir = tmp_path / "results" / "baseline"
+    scenario_dir.mkdir(parents=True)
+    for run_id in (0, 2):
+        model_path = scenario_dir / f"Results_model_run_{run_id}.csv"
+        consumer_path = scenario_dir / f"Results_agents_consumers_run_{run_id}.csv"
+        model_path.write_text("step,value\n0,1\n1,2\n2,3\n", encoding="utf-8")
+        consumer_path.write_text("agent,value\na,1\n", encoding="utf-8")
+
+    class FakeFuture:
+        def __init__(self, value: Path) -> None:
+            self.value = value
+
+        def result(self) -> Path:
+            return self.value
+
+    class FakePool:
+        submitted_ids: list[int] = []
+
+        def __init__(self, max_workers: int | None = None) -> None:
+            self.max_workers = max_workers
+
+        def __enter__(self) -> "FakePool":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def submit(self, function: object, run_id: int, *args: object) -> FakeFuture:
+            self.submitted_ids.append(run_id)
+            return FakeFuture(scenario_dir / f"Results_model_run_{run_id}.csv")
+
+    FakePool.submitted_ids = []
+
+    with (
+        patch("absice.runner.ProcessPoolExecutor", FakePool),
+        patch("absice.runner.as_completed", side_effect=lambda futures: futures),
+    ):
+        results = run_batch(
+            config_path=config_path,
+            paths_yaml=None,
+            n_runs=3,
+            workers=1,
+            output_dir=tmp_path / "results",
+            label="baseline",
+            project_root=tmp_path,
+        )
+
+    assert FakePool.submitted_ids == [1]
+    assert results == [
+        scenario_dir / "Results_model_run_0.csv",
+        scenario_dir / "Results_model_run_1.csv",
+        scenario_dir / "Results_model_run_2.csv",
+    ]
 
 
 def test_run_single_loads_data_and_saves_results(

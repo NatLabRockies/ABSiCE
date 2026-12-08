@@ -1,5 +1,6 @@
 """Run single and parallel ABSiCE simulations."""
 
+import csv
 import os
 import shutil
 import sys
@@ -13,6 +14,92 @@ from ABM_CE_PV_Model import ABM_CE_PV
 from absice.data.data_loader import DataLoader, LoadedData
 from absice.schemas.data_paths_config import DataPathsConfig
 from absice.schemas.simulation_config import SimulationConfig
+
+
+def _csv_is_complete(path: Path, expected_rows: int | None = None) -> bool:
+    """Return whether a CSV is nonempty, structurally valid, and fully readable."""
+    try:
+        with path.open("r", encoding="utf-8", newline="") as csv_file:
+            reader = csv.reader(csv_file, strict=True)
+            header = next(reader, None)
+            if not header:
+                return False
+
+            row_count = 0
+            for row in reader:
+                if len(row) != len(header):
+                    return False
+                row_count += 1
+
+        return row_count > 0 and (
+            expected_rows is None or row_count == expected_rows
+        )
+    except (OSError, UnicodeDecodeError, csv.Error):
+        return False
+
+
+def _completion_marker_path(output_path: Path) -> Path:
+    return output_path.with_suffix(".complete")
+
+
+def _completion_in_progress_path(output_path: Path) -> Path:
+    return output_path.with_suffix(".inprogress")
+
+
+def _write_completion_marker(
+    output_path: Path,
+    consumer_output_path: Path,
+) -> None:
+    marker_path = _completion_marker_path(output_path)
+    temporary_path = marker_path.with_name(
+        f"{marker_path.name}.{os.getpid()}.tmp"
+    )
+    temporary_path.write_text(
+        f"{output_path.stat().st_size},{consumer_output_path.stat().st_size}\n",
+        encoding="utf-8",
+    )
+    os.replace(temporary_path, marker_path)
+
+
+def _run_outputs_are_complete(
+    output_path: Path,
+    expected_model_rows: int,
+) -> bool:
+    consumer_output_path = output_path.with_name(
+        output_path.name.replace(
+            "Results_model_run_",
+            "Results_agents_consumers_run_",
+        )
+    )
+    marker_path = _completion_marker_path(output_path)
+
+    try:
+        model_size = output_path.stat().st_size
+        consumer_size = consumer_output_path.stat().st_size
+    except OSError:
+        return False
+
+    if model_size == 0 or consumer_size == 0:
+        return False
+
+    if marker_path.exists():
+        try:
+            return marker_path.read_text(encoding="utf-8").strip() == (
+                f"{model_size},{consumer_size}"
+            )
+        except OSError:
+            return False
+
+    if _completion_in_progress_path(output_path).exists():
+        return False
+
+    if not _csv_is_complete(output_path, expected_model_rows):
+        return False
+    if not _csv_is_complete(consumer_output_path):
+        return False
+
+    _write_completion_marker(output_path, consumer_output_path)
+    return True
 
 
 def run_single(
@@ -222,7 +309,7 @@ def run_batch(
 
     Each replicate receives a unique seed based on its run ID. Every
     worker loads its own configuration and input data, runs the model,
-    and writes a separate CSV file.
+    and writes a separate CSV file. Existing complete run outputs are skipped.
 
     Parameters
     ----------
@@ -285,19 +372,44 @@ def run_batch(
         exist_ok=True,
     )
 
+    config = SimulationConfig.from_yaml(config_path)
+    expected_model_rows = config.run.last_step + 1
+    output_paths: list[Path] = [
+        scenario_dir / f"Results_model_run_{run_id}.csv"
+        for run_id in range(n_runs)
+    ]
+    missing_run_ids: list[int] = []
+    for run_id, output_path in enumerate(output_paths):
+        if not _run_outputs_are_complete(output_path, expected_model_rows):
+            missing_run_ids.append(run_id)
+
+    completed_count = n_runs - len(missing_run_ids)
+    if not missing_run_ids:
+        print(
+            f"All {n_runs} runs already complete; skipping scenario.",
+            flush=True,
+        )
+        return output_paths
+
+    if completed_count:
+        print(
+            f"Skipping {completed_count} completed run(s); "
+            f"submitting {len(missing_run_ids)} incomplete run(s).",
+            flush=True,
+        )
+
     worker_count = workers or os.cpu_count() or 1
     start_time = time.perf_counter()
 
     print(
-        f"Launching {n_runs} runs on {worker_count} workers...",
+        f"Launching {len(missing_run_ids)} runs on {worker_count} workers...",
         flush=True,
     )
 
     futures_to_run_id: dict[Future[Path], int] = {}
-    output_paths: list[Path | None] = [None] * n_runs
 
     with ProcessPoolExecutor(max_workers=workers) as pool:
-        for run_id in range(n_runs):
+        for run_id in missing_run_ids:
             future = pool.submit(
                 _worker,
                 run_id,
@@ -337,11 +449,7 @@ def run_batch(
         flush=True,
     )
 
-    return [
-        path
-        for path in output_paths
-        if path is not None
-    ]
+    return output_paths
 
 
 def write_default_config(output: Path) -> None:
@@ -589,6 +697,14 @@ def _execute_and_save(
     """
     from ABM_CE_PV_ConsumerAgents import Consumers
 
+    marker_path = _completion_marker_path(output_path)
+    in_progress_path = _completion_in_progress_path(output_path)
+    marker_path.unlink(missing_ok=True)
+    in_progress_path.touch()
+    consumer_output_path = output_path.parent / output_path.name.replace(
+        "Results_model_run_", "Results_agents_consumers_run_"
+    )
+
     model = ABM_CE_PV(
         config=config,
         data=data,
@@ -612,7 +728,6 @@ def _execute_and_save(
     consumer_results: pd.DataFrame = (
         model.datacollector.get_agenttype_vars_dataframe(Consumers)
     )
-    consumer_output_path = output_path.parent / output_path.name.replace(
-        "Results_model_run_", "Results_agents_consumers_run_"
-    )
     consumer_results.to_csv(consumer_output_path)
+    _write_completion_marker(output_path, consumer_output_path)
+    in_progress_path.unlink(missing_ok=True)
