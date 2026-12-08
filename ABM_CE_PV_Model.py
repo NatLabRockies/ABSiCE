@@ -1243,6 +1243,8 @@ class ABM_CE_PV(Model):
                 "Waste Recycle (Kg)": lambda a: report_output_consumer(a, "recycle_kg"),
                 "Waste Landfill (Kg)": lambda a: report_output_consumer(a, "landfill_kg"),
                 "Waste Hoard (Kg)": lambda a: report_output_consumer(a, "hoard_kg"),
+                "Waste Released From Storage (Kg)": lambda a: report_output_consumer(a, "released_kg"),
+                "Waste Hoard Stock (Kg)": lambda a: report_output_consumer(a, "hoard_stock_kg"),
                 "Total Waste (ton)": lambda a: report_output_consumer(a, "total_waste_ton"),
                 "Total Waste (m2)": lambda a: report_output_consumer(a, "total_waste_m2"),
                 "Installed Capacity (W)": lambda a: report_output_consumer(a, "total_installed_capacity_W"),
