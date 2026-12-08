@@ -109,6 +109,285 @@ from absice.data.data_loader import LoadedData
 from absice.schemas.simulation_config import SimulationConfig
 
 
+def filter_uspvdb_for_model(
+    uspvdb: pd.DataFrame, pvice_waste_eol_df: pd.DataFrame
+) -> pd.DataFrame:
+    """Filter USPVDB sites down to the ones usable by the model.
+
+    Drops sites with no ReEDS PCA match, then restricts to PCAs that have
+    a PV ICE waste time series (e.g. drops p119, p122): sites without waste
+    data would create agents with no waste to process and fail downstream
+    date-based waste lookups on multi-step runs.
+    """
+    uspvdb = uspvdb[uspvdb["PCA"] != PCA_MISSING_VALUE].copy()
+    waste_pcas = set(pvice_waste_eol_df["pca"].unique())
+    uspvdb = uspvdb[uspvdb["PCA"].isin(waste_pcas)].copy()
+    return uspvdb
+
+
+def build_pca_data(gis: pd.DataFrame) -> pd.DataFrame:
+    """Build the PCA/Long/Lat table used for PCA-resolution distance
+    calculations and consumer-agent reporting, from GIS centroid data."""
+    pca_data = gis.reset_index().copy()
+    index_column = pca_data.columns[0]
+    pca_data = pca_data[[index_column, "long", "lat"]].rename(
+        columns={
+            index_column: "PCA",
+            "long": "Long",
+            "lat": "Lat",
+        }
+    )
+    return pca_data
+
+
+def write_distance_files(
+    *,
+    resolution,
+    rtn,
+    solar_cycle,
+    recycler_data,
+    uspvdb,
+    pca_data,
+    file_names,
+    landfill_data_params,
+    model_dir,
+):
+    """Compute and write all distance-matrix CSVs to the mode-specific dirs.
+
+    Side-effect only: writes CSVs to RTN/, SolarCycle/, or TEMP/ (all
+    resolved as subdirectories of ``model_dir``) and returns nothing. This
+    reproduces exactly what used to run inline inside ABM_CE_PV.__init__
+    behind a now-removed config flag, with two fixes: every formerly-relative
+    "../../../TEMP/..." path (CWD-dependent, broken under `run.py run`) is
+    now resolved as ``model_dir/TEMP/<name>``, and the duplicate
+    site_recycler_distances.csv write in the solar_cycle branch has been
+    collapsed to one write.
+
+    Note: the pre-existing RTN write(RTN/)-vs-read(TEMP) mismatch for the
+    site-level recycler distance file is intentionally left as-is (the
+    DataLoader always reads site_recycler_distances.csv from TEMP/,
+    regardless of rtn).
+    """
+
+    def _path(subdir, name):
+        return os.path.join(model_dir, subdir, name)
+
+    def _write(df, subdir, name, **kwargs):
+        path = _path(subdir, name)
+        df.to_csv(path, **kwargs)
+        print(f"Wrote {path}")
+
+    # Function to calculate the Haversine distance between two points
+    # given their latitude and longitude
+    def haversine(lat1, lon1, lat2, lon2):
+        # Convert latitude and longitude from degrees to radians
+        lat1, lon1, lat2, lon2 = map(radians, [lat1, lon1, lat2, lon2])
+
+        # Haversine formula
+        dlon = lon2 - lon1
+        dlat = lat2 - lat1
+        a = sin(dlat / 2)**2 + cos(lat1) * cos(lat2) * \
+            sin(dlon / 2)**2
+        c = 2 * atan2(sqrt(a), sqrt(1 - a))
+        return 6371 * c  # Radius of the Earth in kilometers
+
+    def haversine_vectorized(lat1: np.ndarray, lon1: np.ndarray, lat2: np.ndarray, lon2: np.ndarray) -> np.ndarray:
+        # Convert latitude and longitude from degrees to radians
+        lat1, lon1, lat2, lon2 = map(np.radians, [lat1, lon1, lat2, lon2])
+
+        # Haversine formula
+        # Convert inputs to 2D arrays for broadcasting
+        # Let M and N be the lengths of lat1/lon1 and lat2/lon2 respectively
+        # Before broadcasting:
+        # lat1, lon1: shape (M,)
+        # lat2, lon2: shape (N,)
+        # After broadcasting:
+        # lat2 and lon2 become shape (N, 1)
+        # Resulting distance matrix will have shape (N, M)
+        # This computes distances from each point in (lat2, lon2) to all points in (lat1, lon1)
+        dlon = lon2[:, np.newaxis] - lon1
+        dlat = lat2[:, np.newaxis] - lat1
+        a = np.sin(dlat / 2)**2 + np.cos(lat1[np.newaxis, :]) * np.cos(lat2[:, np.newaxis]) * \
+            np.sin(dlon / 2)**2
+        c = 2 * np.arctan2(np.sqrt(a), np.sqrt(1 - a))
+        return 6371 * c  # Radius of the Earth in kilometers
+
+    if solar_cycle:
+        # If using the solar cycle landfill cost data
+        landfills_data = pd.read_csv(
+            _path("SolarCycle", file_names["Solar Cycle landfill data"]),
+            index_col=0,
+        )
+    else:
+        landfills_data = pd.read_csv(_path("TEMP", file_names['Landfill data']))
+
+    if resolution == ConsumerAgentResolution.PCA:
+
+        # Create an empty DataFrame to store distances
+        distance_df = pd.DataFrame(columns=pca_data['PCA'],
+                                index=recycler_data['Recycler Name'])
+        distance_df2 = pd.DataFrame(columns=pca_data['PCA'],
+                                    index=landfills_data[landfill_data_params['landfill_name_column']])
+
+        # Calculate distances between each PCA and each recycler
+        for pca_index, pca_row in pca_data.iterrows():
+            pca_lat = pca_row['Lat']
+            pca_lon = pca_row['Long']
+
+            for recycler_index, recycler_row in recycler_data.iterrows():
+                recycler_lat = recycler_row['Latitude']
+                recycler_lon = recycler_row['Longitude']
+                distance = haversine(float(pca_lat), float(pca_lon),
+                                    float(recycler_lat),
+                                    float(recycler_lon))
+
+                # Fill in the distance in the DataFrame
+                distance_df.at[recycler_row['Recycler Name'],
+                            pca_row['PCA']] = distance
+
+            for landfills_index, landfills_row in \
+                    landfills_data.iterrows():
+                landfills_lat = landfills_row['Latitude']
+                landfills_lon = landfills_row['Longitude']
+
+                distance2 = haversine(pca_lat, pca_lon,
+                                    landfills_lat, landfills_lon)
+
+                # Fill in the distance in the DataFrame
+                distance_df2.at[landfills_row[landfill_data_params['landfill_name_column']],
+                                pca_row['PCA']] = distance2
+
+        # Save the distances to a CSV file
+        if rtn:
+            # If using the RTN model results from Texas A&M University
+            # save the distances to the RTN model folder
+            _write(distance_df, "RTN", "pca_recycler_distances.csv")
+            _write(distance_df2, "RTN", file_names['PCA-landfill distances'])
+        else:
+            _write(distance_df, "TEMP", "pca_recycler_distances.csv")
+            if solar_cycle:
+                # If using the solar cycle landfill cost data
+                # save the landfill distances to the solar cycle folder
+                _write(distance_df2, "SolarCycle", file_names['PCA-landfill distances'])
+            else:
+                _write(distance_df2, "TEMP", file_names['PCA-landfill distances'])
+
+        # Calculate distances for Universal Waste Landfills (PCA resolution)
+        universal_waste_landfills_data = pd.read_csv(
+            _path("TEMP", file_names['Universal Waste Landfills data']))
+        uw_landfill_distance_df = pd.DataFrame(columns=pca_data['PCA'],
+                                    index=universal_waste_landfills_data['Facility Name'])
+
+        for pca_index, pca_row in pca_data.iterrows():
+            pca_lat = pca_row['Lat']
+            pca_lon = pca_row['Long']
+
+            for uw_landfill_index, uw_landfill_row in universal_waste_landfills_data.iterrows():
+                uw_landfill_lat = uw_landfill_row['Latitude']
+                uw_landfill_lon = uw_landfill_row['Longitude']
+
+                distance_uw_landfill = haversine(pca_lat, pca_lon,
+                                    uw_landfill_lat, uw_landfill_lon)
+
+                uw_landfill_distance_df.at[uw_landfill_row['Facility Name'],
+                                pca_row['PCA']] = distance_uw_landfill
+
+        _write(uw_landfill_distance_df, "TEMP", "universal_waste_pca_landfill_distances.csv")
+
+        # Calculate distances for Universal Waste Recyclers (PCA resolution)
+        universal_waste_recyclers_data = pd.read_csv(
+            _path("TEMP", file_names['Universal Waste Recyclers data']))
+        uw_recycler_distance_df = pd.DataFrame(columns=pca_data['PCA'],
+                                    index=universal_waste_recyclers_data['Recycler Name'])
+
+        for pca_index, pca_row in pca_data.iterrows():
+            pca_lat = pca_row['Lat']
+            pca_lon = pca_row['Long']
+
+            for uw_recycler_index, uw_recycler_row in universal_waste_recyclers_data.iterrows():
+                uw_recycler_lat = uw_recycler_row['Latitude']
+                uw_recycler_lon = uw_recycler_row['Longitude']
+
+                distance_uw_recycler = haversine(pca_lat, pca_lon,
+                                    uw_recycler_lat, uw_recycler_lon)
+
+                uw_recycler_distance_df.at[uw_recycler_row['Recycler Name'],
+                                pca_row['PCA']] = distance_uw_recycler
+
+        _write(uw_recycler_distance_df, "TEMP", "universal_waste_pca_recycler_distances.csv")
+
+    if resolution == ConsumerAgentResolution.SITE:
+
+        # Calculate distances between each site and each recycler and landfill
+
+        site_lats = uspvdb['Latitude'].to_numpy().astype(float)
+        site_lons = uspvdb['Longitude'].to_numpy().astype(float)
+        recycler_lats = recycler_data['Latitude'].to_numpy().astype(float)
+        recycler_lons = recycler_data['Longitude'].to_numpy().astype(float)
+        landfill_lats = landfills_data['Latitude'].to_numpy().astype(float)
+        landfill_lons = landfills_data['Longitude'].to_numpy().astype(float)
+
+        distance_matrix_recycler = haversine_vectorized(
+            site_lats, site_lons, recycler_lats, recycler_lons)
+        distance_matrix_landfill = haversine_vectorized(
+            site_lats, site_lons, landfill_lats, landfill_lons)
+
+        landfill_distance_df = pd.DataFrame(distance_matrix_landfill,
+                                                index=landfills_data[landfill_data_params['landfill_name_column']],
+                                                columns=uspvdb['case_id'])
+
+        site_recycler_distance_df = pd.DataFrame(distance_matrix_recycler,
+                                                index=recycler_data['Recycler Name'],
+                                                columns=uspvdb['case_id'])
+        if rtn:
+            # If using the RTN model results from Texas A&M University
+            # save the distances to the RTN model folder
+            _write(site_recycler_distance_df, "RTN", "site_recycler_distances.csv")
+            _write(landfill_distance_df, "RTN", "site_landfill_distances.csv")
+        else:
+            _write(site_recycler_distance_df, "TEMP", "site_recycler_distances.csv")
+            if solar_cycle:
+                # If using the solar cycle landfill cost data
+                # save the landfill distances to the solar cycle folder
+                _write(landfill_distance_df, "SolarCycle", "site_landfill_distances.csv")
+            else:
+                _write(landfill_distance_df, "TEMP", "site_landfill_distances.csv")
+
+        hazardous_landfills_data = pd.read_csv(_path("TEMP", "Landfills_data_SA.csv"))
+        hazardous_landfill_lats = hazardous_landfills_data['Latitude'].to_numpy().astype(float)
+        hazardous_landfill_lons = hazardous_landfills_data['Longitude'].to_numpy().astype(float)
+        hazardous_landfill_distance_matrix = haversine_vectorized(
+            site_lats, site_lons, hazardous_landfill_lats, hazardous_landfill_lons)
+        hazardous_landfill_distance_df = pd.DataFrame(hazardous_landfill_distance_matrix,
+                                                index=hazardous_landfills_data['Facility Name'],
+                                                columns=uspvdb['case_id'])
+        _write(hazardous_landfill_distance_df, "TEMP", 'hazardous_site_landfill_distances.csv')
+
+        # Calculate distances for Universal Waste Landfills
+        universal_waste_landfills_data = pd.read_csv(
+            _path("TEMP", file_names['Universal Waste Landfills data']))
+        uw_landfill_lats = universal_waste_landfills_data['Latitude'].to_numpy().astype(float)
+        uw_landfill_lons = universal_waste_landfills_data['Longitude'].to_numpy().astype(float)
+        uw_landfill_distance_matrix = haversine_vectorized(
+            site_lats, site_lons, uw_landfill_lats, uw_landfill_lons)
+        uw_landfill_distance_df = pd.DataFrame(uw_landfill_distance_matrix,
+                                                index=universal_waste_landfills_data['Facility Name'],
+                                                columns=uspvdb['case_id'])
+        _write(uw_landfill_distance_df, "TEMP", 'universal_waste_site_landfill_distances.csv')
+
+        # Calculate distances for Universal Waste Recyclers
+        universal_waste_recyclers_data = pd.read_csv(
+            _path("TEMP", file_names['Universal Waste Recyclers data']))
+        uw_recycler_lats = universal_waste_recyclers_data['Latitude'].to_numpy().astype(float)
+        uw_recycler_lons = universal_waste_recyclers_data['Longitude'].to_numpy().astype(float)
+        uw_recycler_distance_matrix = haversine_vectorized(
+            site_lats, site_lons, uw_recycler_lats, uw_recycler_lons)
+        uw_recycler_distance_df = pd.DataFrame(uw_recycler_distance_matrix,
+                                                index=universal_waste_recyclers_data['Recycler Name'],
+                                                columns=uspvdb['case_id'])
+        _write(uw_recycler_distance_df, "TEMP", 'universal_waste_site_recycler_distances.csv')
+
+
 class ABM_CE_PV(Model):
     def __init__(self, config: SimulationConfig, data: LoadedData) -> None:
         """
@@ -152,8 +431,8 @@ class ABM_CE_PV(Model):
         # Consumer configuration
         consumer_agent_resolution = config.consumer.resolution
         model_states = config.consumer.model_states
-        consumers_distribution = config.consumer.consumers_distribution
-        product_distribution = config.consumer.product_distribution
+        # consumers_distribution / product_distribution are read directly by
+        # Consumers from self.model.config.consumer.*.
 
         # Product configuration
         total_number_product = config.product.total_number_product
@@ -173,32 +452,25 @@ class ABM_CE_PV(Model):
 
         # Theory of Planned Behavior configuration
         theory_of_planned_behavior = config.tpb.theory_of_planned_behavior
-        w_sn_eol = config.tpb.w_sn_eol
-        w_pbc_eol = config.tpb.w_pbc_eol
-        w_a_eol = config.tpb.w_a_eol
-        w_sn_reuse = config.tpb.w_sn_reuse
-        w_pbc_reuse = config.tpb.w_pbc_reuse
-        w_a_reuse = config.tpb.w_a_reuse
-        att_distrib_param_eol = config.tpb.att_distrib_param_eol
-        att_distrib_param_reuse = config.tpb.att_distrib_param_reuse
+        # w_sn_eol/w_pbc_eol/w_a_eol/w_sn_reuse/w_pbc_reuse/w_a_reuse and
+        # att_distrib_param_eol/att_distrib_param_reuse are read directly by
+        # Consumers from self.model.config.tpb.*.
         extended_tpb = config.tpb.extended_tpb.model_dump(by_alias=True)
 
         # Cost configuration
-        hoarding_cost = config.cost.hoarding_cost
         landfill_cost = config.cost.landfill_cost.copy()
         hazardous_waste_management_cost = config.cost.hazardous_waste_management_cost.copy()
         original_recycling_cost = config.cost.original_recycling_cost.copy()
-        recycling_learning_shape_factor = config.cost.recycling_learning_shape_factor
         repairability = config.cost.repairability
         original_repairing_cost = config.cost.original_repairing_cost.copy()
-        repairing_learning_shape_factor = config.cost.repairing_learning_shape_factor
-        scndhand_mkt_pric_rate = config.cost.scndhand_mkt_pric_rate
         fsthand_mkt_pric = config.cost.fsthand_mkt_pric
         fsthand_mkt_pric_reg_param = config.cost.fsthand_mkt_pric_reg_param
-        refurbisher_margin = config.cost.refurbisher_margin
         transportation_cost = config.cost.transportation_cost
         hazardous_transportation_cost = config.cost.hazardous_transportation_cost
-        used_product_substitution_rate = config.cost.used_product_substitution_rate
+        # hoarding_cost, used_product_substitution_rate,
+        # recycling_learning_shape_factor, repairing_learning_shape_factor,
+        # scndhand_mkt_pric_rate, and refurbisher_margin are read directly by
+        # the relevant agents from self.model.config.cost.*.
         imperfect_substitution = config.cost.imperfect_substitution
         sa_landfill_costs = config.cost.sa_landfill_costs
 
@@ -228,7 +500,6 @@ class ABM_CE_PV(Model):
         pca = config.data_source.pca
         pca_scenario = config.data_source.pca_scenario
         geopy = config.data_source.geopy
-        calculate_distances = config.data_source.calculate_distances
         rtn = config.data_source.rtn
         solar_cycle = config.data_source.solar_cycle
 
@@ -237,6 +508,12 @@ class ABM_CE_PV(Model):
         file_name = config.legacy_data.file_name.model_dump(by_alias=True)
 
         self.seed = seed
+        # Seed every RNG the model relies on. Mesa's super().__init__(seed=...)
+        # only seeds self.random; agent logic also uses the global random module
+        # and numpy, so seed those too for reproducible per-run results.
+        if seed is not None:
+            random.seed(seed)
+            np.random.seed(seed)
         self.timestep = timestep
         self.rtn = rtn
         self.solar_cycle = solar_cycle
@@ -277,9 +554,9 @@ class ABM_CE_PV(Model):
 
             self.uspvdb = data.uspvdb.copy()
             self.reeds_data = data.reeds_data.copy()
-            self.uspvdb = self.uspvdb[
-                self.uspvdb["PCA"] != PCA_MISSING_VALUE
-            ].copy()
+            self.uspvdb = filter_uspvdb_for_model(
+                self.uspvdb, data.pvice_waste_eol_df
+            )
 
         GIS = data.gis_centroids.copy()
     
@@ -447,17 +724,7 @@ class ABM_CE_PV(Model):
 
         # Load PCA data if needed for distance calculations and for consumer agent reporting
         if self.consumer_agent_resolution == ConsumerAgentResolution.PCA:
-            self.pca_data = GIS.reset_index().copy()
-            index_column = self.pca_data.columns[0]
-            self.pca_data = self.pca_data[
-                [index_column, "long", "lat"]
-            ].rename(
-                columns={
-                    index_column: "PCA",
-                    "long": "Long",
-                    "lat": "Lat",
-                }
-            )
+            self.pca_data = build_pca_data(GIS)
 
         if pv_ice:
 
@@ -479,234 +746,6 @@ class ABM_CE_PV(Model):
 
             self.df2 = r1.scenario['standard'].material['silicon'].matdataOut_m
             self.df2.to_csv("df2_matdataout.csv", index=False)
-
-        if calculate_distances:
-            # Function to calculate the Haversine distance between two points
-            # given their latitude and longitude
-            def haversine(lat1, lon1, lat2, lon2):
-                # Convert latitude and longitude from degrees to radians
-                lat1, lon1, lat2, lon2 = map(radians,
-                                             [lat1, lon1, lat2, lon2])
-
-                # Haversine formula
-                dlon = lon2 - lon1
-                dlat = lat2 - lat1
-                a = sin(dlat / 2)**2 + cos(lat1) * cos(lat2) * \
-                    sin(dlon / 2)**2
-                c = 2 * atan2(sqrt(a), sqrt(1 - a))
-                return 6371 * c  # Radius of the Earth in kilometers
-
-            def haversine_vectorized(lat1: np.ndarray, lon1: np.ndarray, lat2: np.ndarray, lon2: np.ndarray) -> np.ndarray:
-                # Convert latitude and longitude from degrees to radians
-                lat1, lon1, lat2, lon2 = map(np.radians,
-                                             [lat1, lon1, lat2, lon2])
-
-                # Haversine formula
-                # Convert inputs to 2D arrays for broadcasting
-                # Let M and N be the lengths of lat1/lon1 and lat2/lon2 respectively
-                # Before broadcasting:
-                # lat1, lon1: shape (M,)
-                # lat2, lon2: shape (N,)
-                # After broadcasting: 
-                # lat2 and lon2 become shape (N, 1)
-                # Resulting distance matrix will have shape (N, M)
-                # This computes distances from each point in (lat2, lon2) to all points in (lat1, lon1)
-                dlon = lon2[:, np.newaxis] - lon1 
-                dlat = lat2[:, np.newaxis] - lat1 
-                a = np.sin(dlat / 2)**2 + np.cos(lat1[np.newaxis, :]) * np.cos(lat2[:, np.newaxis]) * \
-                    np.sin(dlon / 2)**2
-                c = 2 * np.arctan2(np.sqrt(a), np.sqrt(1 - a))
-                return 6371 * c  # Radius of the Earth in kilometers
-            
-            if self.solar_cycle:
-                # If using the solar cycle landfill cost data
-                landfills_data = pd.read_csv(os.path.join(
-                    os.path.dirname(__file__),
-                    "SolarCycle", "wbj_solar_cycle_combined.csv"),
-                    index_col=0)
-                
-            else:
-                landfills_data = pd.read_csv("../../../TEMP/" +
-                                                self.file_names['Landfill data'])
-                
-            if self.consumer_agent_resolution == ConsumerAgentResolution.PCA:
-
-                # Create an empty DataFrame to store distances
-                distance_df = pd.DataFrame(columns=self.pca_data['PCA'],
-                                        index=self.recycler_data['Recycler Name'])
-                distance_df2 = pd.DataFrame(columns=self.pca_data['PCA'],
-                                            index=landfills_data[self.landfill_data_params['landfill_name_column']])
-
-                # Calculate distances between each PCA and each recycler
-                for pca_index, pca_row in self.pca_data.iterrows():
-                    pca_lat = pca_row['Lat']
-                    pca_lon = pca_row['Long']
-
-                    for recycler_index, recycler_row in self.recycler_data.iterrows():
-                        recycler_lat = recycler_row['Latitude']
-                        recycler_lon = recycler_row['Longitude']
-                        distance = haversine(float(pca_lat), float(pca_lon),
-                                            float(recycler_lat),
-                                            float(recycler_lon))
-
-                        # Fill in the distance in the DataFrame
-                        distance_df.at[recycler_row['Recycler Name'],
-                                    pca_row['PCA']] = distance
-
-                    for landfills_index, landfills_row in \
-                            landfills_data.iterrows():
-                        landfills_lat = landfills_row['Latitude']
-                        landfills_lon = landfills_row['Longitude']
-
-                        distance2 = haversine(pca_lat, pca_lon,
-                                            landfills_lat, landfills_lon)
-
-                        # Fill in the distance in the DataFrame
-                        distance_df2.at[landfills_row[self.landfill_data_params['landfill_name_column']],
-                                        pca_row['PCA']] = distance2
-
-                # Save the distances to a CSV file
-                if self.rtn:
-                    # If using the RTN model results from Texas A&M University
-                    # save the distances to the RTN model folder
-                    distance_df.to_csv(os.path.join(os.path.dirname(__file__), "RTN", "pca_recycler_distances.csv"))
-                    distance_df2.to_csv(os.path.join(os.path.dirname(__file__), "RTN",
-                                                    self.file_names['PCA-landfill distances']))                   
-                else:
-                    distance_df.to_csv("../../../TEMP/pca_recycler_distances.csv")
-                    if self.solar_cycle:
-                        # If using the solar cycle landfill cost data
-                        # save the landfill distances to the solar cycle folder
-                        distance_df2.to_csv(os.path.join(
-                        os.path.dirname(__file__), "SolarCycle",
-                        self.file_names['PCA-landfill distances']))
-                    else:
-                        distance_df2.to_csv("../../../TEMP/" +
-                                        self.file_names['PCA-landfill distances'])
-
-                # Calculate distances for Universal Waste Landfills (PCA resolution)
-                universal_waste_landfills_data = pd.read_csv("../../../TEMP/" + self.file_names['Universal Waste Landfills data'])
-                uw_landfill_distance_df = pd.DataFrame(columns=self.pca_data['PCA'],
-                                            index=universal_waste_landfills_data['Facility Name'])
-                
-                for pca_index, pca_row in self.pca_data.iterrows():
-                    pca_lat = pca_row['Lat']
-                    pca_lon = pca_row['Long']
-                    
-                    for uw_landfill_index, uw_landfill_row in universal_waste_landfills_data.iterrows():
-                        uw_landfill_lat = uw_landfill_row['Latitude']
-                        uw_landfill_lon = uw_landfill_row['Longitude']
-                        
-                        distance_uw_landfill = haversine(pca_lat, pca_lon,
-                                            uw_landfill_lat, uw_landfill_lon)
-                        
-                        uw_landfill_distance_df.at[uw_landfill_row['Facility Name'],
-                                        pca_row['PCA']] = distance_uw_landfill
-                
-                uw_landfill_distance_df.to_csv("../../../TEMP/universal_waste_pca_landfill_distances.csv")
-                
-                # Calculate distances for Universal Waste Recyclers (PCA resolution)
-                universal_waste_recyclers_data = pd.read_csv("../../../TEMP/" + self.file_names['Universal Waste Recyclers data'])
-                uw_recycler_distance_df = pd.DataFrame(columns=self.pca_data['PCA'],
-                                            index=universal_waste_recyclers_data['Recycler Name'])
-                
-                for pca_index, pca_row in self.pca_data.iterrows():
-                    pca_lat = pca_row['Lat']
-                    pca_lon = pca_row['Long']
-                    
-                    for uw_recycler_index, uw_recycler_row in universal_waste_recyclers_data.iterrows():
-                        uw_recycler_lat = uw_recycler_row['Latitude']
-                        uw_recycler_lon = uw_recycler_row['Longitude']
-                        
-                        distance_uw_recycler = haversine(pca_lat, pca_lon,
-                                            uw_recycler_lat, uw_recycler_lon)
-                        
-                        uw_recycler_distance_df.at[uw_recycler_row['Recycler Name'],
-                                        pca_row['PCA']] = distance_uw_recycler
-                
-                uw_recycler_distance_df.to_csv("../../../TEMP/universal_waste_pca_recycler_distances.csv")
-                
-            if self.consumer_agent_resolution == ConsumerAgentResolution.SITE:
-
-                # Calculate distances between each site and each recycler and landfill
-                
-                site_lats = self.uspvdb['Latitude'].to_numpy().astype(float)
-                site_lons = self.uspvdb['Longitude'].to_numpy().astype(float)
-                recycler_lats = self.recycler_data['Latitude'].to_numpy().astype(float)
-                recycler_lons = self.recycler_data['Longitude'].to_numpy().astype(float)
-                landfill_lats = landfills_data['Latitude'].to_numpy().astype(float)
-                landfill_lons = landfills_data['Longitude'].to_numpy().astype(float)
-
-                distance_matrix_recycler = haversine_vectorized(
-                    site_lats, site_lons, recycler_lats, recycler_lons)
-                distance_matrix_landfill = haversine_vectorized(
-                    site_lats, site_lons, landfill_lats, landfill_lons)
-                
-                landfill_distance_df = pd.DataFrame(distance_matrix_landfill,
-                                                        index=landfills_data[self.landfill_data_params['landfill_name_column']],
-                                                        columns=self.uspvdb['case_id'])
-                                                    
-                site_recycler_distance_df = pd.DataFrame(distance_matrix_recycler,
-                                                        index=self.recycler_data['Recycler Name'],
-                                                        columns=self.uspvdb['case_id'])
-                if self.rtn:
-                    # If using the RTN model results from Texas A&M University
-                    # save the distances to the RTN model folder
-                    site_recycler_distance_df.to_csv(os.path.join(
-                        os.path.dirname(__file__), "RTN",
-                        "site_recycler_distances.csv"))
-                    landfill_distance_df.to_csv(os.path.join(
-                        os.path.dirname(__file__), "RTN",
-                        "site_landfill_distances.csv"))
-                else:
-                    site_recycler_distance_df.to_csv("../../../TEMP/site_recycler_distances.csv")
-                    if self.solar_cycle:
-                        # If using the solar cycle landfill cost data
-                        # save the landfill distances to the solar cycle folder
-                        site_recycler_distance_df.to_csv("../../../TEMP/site_recycler_distances.csv")
-                        landfill_distance_df.to_csv(os.path.join(
-                            os.path.dirname(__file__), "SolarCycle",
-                            "site_landfill_distances.csv"))
-                    else:
-                        landfill_distance_df.to_csv("../../../TEMP/site_landfill_distances.csv")
-
-                hazardous_landfills_data = pd.read_csv("../../../TEMP/Landfills_data_SA.csv")
-                hazardous_landfill_lats = hazardous_landfills_data['Latitude'].to_numpy().astype(float)
-                hazardous_landfill_lons = hazardous_landfills_data['Longitude'].to_numpy().astype(float)
-                hazardous_landfill_distance_matrix = haversine_vectorized(
-                    site_lats, site_lons, hazardous_landfill_lats, hazardous_landfill_lons)
-                hazardous_landfill_distance_df = pd.DataFrame(hazardous_landfill_distance_matrix,
-                                                        index=hazardous_landfills_data['Facility Name'],
-                                                        columns=self.uspvdb['case_id'])
-                hazardous_landfill_distance_df.to_csv(
-                    os.path.join(
-                        os.path.dirname(__file__), "TEMP", 'hazardous_site_landfill_distances.csv'))
-
-                # Calculate distances for Universal Waste Landfills
-                universal_waste_landfills_data = pd.read_csv("../../../TEMP/" + self.file_names['Universal Waste Landfills data'])
-                uw_landfill_lats = universal_waste_landfills_data['Latitude'].to_numpy().astype(float)
-                uw_landfill_lons = universal_waste_landfills_data['Longitude'].to_numpy().astype(float)
-                uw_landfill_distance_matrix = haversine_vectorized(
-                    site_lats, site_lons, uw_landfill_lats, uw_landfill_lons)
-                uw_landfill_distance_df = pd.DataFrame(uw_landfill_distance_matrix,
-                                                        index=universal_waste_landfills_data['Facility Name'],
-                                                        columns=self.uspvdb['case_id'])
-                uw_landfill_distance_df.to_csv(
-                    os.path.join(
-                        os.path.dirname(__file__), "TEMP", 'universal_waste_site_landfill_distances.csv'))
-
-                # Calculate distances for Universal Waste Recyclers
-                universal_waste_recyclers_data = pd.read_csv("../../../TEMP/" + self.file_names['Universal Waste Recyclers data'])
-                uw_recycler_lats = universal_waste_recyclers_data['Latitude'].to_numpy().astype(float)
-                uw_recycler_lons = universal_waste_recyclers_data['Longitude'].to_numpy().astype(float)
-                uw_recycler_distance_matrix = haversine_vectorized(
-                    site_lats, site_lons, uw_recycler_lats, uw_recycler_lons)
-                uw_recycler_distance_df = pd.DataFrame(uw_recycler_distance_matrix,
-                                                        index=universal_waste_recyclers_data['Recycler Name'],
-                                                        columns=self.uspvdb['case_id'])
-                uw_recycler_distance_df.to_csv(
-                    os.path.join(
-                        os.path.dirname(__file__), "TEMP", 'universal_waste_site_recycler_distances.csv'))
 
         self.correct_mat_factor = data.correct_mat_factor.copy()
         self.hazardous_landfill_cost_df = (
@@ -746,31 +785,16 @@ class ABM_CE_PV(Model):
         )
 
         if self.rtn:
-            # RTN cost data has not yet been added to LoadedData.
-            self.recycling_costs_df = pd.read_csv(
-                os.path.join(
-                    os.path.dirname(__file__),
-                    "RTN",
-                    self.file_names["Recycling data"],
-                )
-            )
+            # RTN cost frames are loaded (raw) by the DataLoader; apply the
+            # timestep-dependent date transform here since it needs self.timestep.
             self.recycling_costs_df = add_date_from_temporal_columns(
-                self.recycling_costs_df, self.timestep
+                data.recycling_costs_raw.copy(), self.timestep
+            )
+            self.landfill_cost_df = add_date_from_temporal_columns(
+                data.landfill_cost_df.copy(), self.timestep
             )
         else:
             self.recycling_costs_df = pd.DataFrame()
-
-        if self.solar_cycle:
-            # Solar Cycle data remains a temporary legacy input.
-            self.landfill_cost_df = pd.read_csv(
-                os.path.join(
-                    os.path.dirname(__file__),
-                    "SolarCycle",
-                    "wbj_solar_cycle_combined.csv",
-                ),
-                index_col=0,
-            )
-        else:
             self.landfill_cost_df = data.landfill_cost_df.copy()
 
         self.pv_ice_yearly_waste = 0
@@ -782,76 +806,31 @@ class ABM_CE_PV(Model):
             self.agent_pca_map = self.create_agent_pca_map(self.num_consumers)
         elif self.consumer_agent_resolution is ConsumerAgentResolution.SITE:
             self.agent_site_map = self.create_agent_site_map()
-        recycler_data_df = (
-            self.recycling_costs_df
-            if self.rtn
-            else self.recycler_distance_df
+        # Recycler node ids are assigned POSITIONALLY: combined-row-index j
+        # across [regular ++ universal-waste] distance frames maps to node
+        # num_consumers + j. Recycler names are NOT unique (duplicate names are
+        # distinct physical facilities at different locations), so a name->id
+        # dict would collapse them and mis-route/lose facilities. Counts use
+        # ROW counts, not .unique().
+        regular_recycler_names = list(
+            self.recycler_distance_df["Recycler Name"].astype(str)
+        )
+        universal_waste_recycler_names = list(
+            self.universal_waste_recycler_distance_df["Recycler Name"].astype(str)
         )
 
-        regular_recycler_names = (
-            recycler_data_df["Recycler Name"]
-            .dropna()
-            .astype(str)
-            .unique()
-            .tolist()
+        # Facility name per node offset, in creation/row order (regular then UW).
+        self.recycler_facilities: list[str] = (
+            regular_recycler_names + universal_waste_recycler_names
         )
+        self.num_regular_recyclers = len(regular_recycler_names)
+        self.num_universal_waste_recyclers = len(universal_waste_recycler_names)
+        self.num_recyclers = len(self.recycler_facilities)
 
-        universal_waste_recycler_names = (
-            self.universal_waste_recycler_distance_df[
-                "Recycler Name"
-            ]
-            .dropna()
-            .astype(str)
-            .unique()
-            .tolist()
-        )
-
-        # Remove names that appear in both datasets while preserving order.
-        self.recycler_names = list(
-            dict.fromkeys(
-                regular_recycler_names
-                + universal_waste_recycler_names
-            )
-        )
-
-        # The agent count must exactly match the number of names.
-        self.num_recyclers = len(self.recycler_names)
-
-        # Keep a separate mutable list for Recyclers.__init__.
-        self.available_recycler_names = (
-            self.recycler_names.copy()
-        )
-
-        self.recycler_name_to_id: dict[str, int] = {
-            name: self.num_consumers + index
-            for index, name in enumerate(
-                reversed(self.recycler_names)
-            )
-        }
-
-        first_recycler_id = self.num_consumers
-        last_recycler_id = (
-            self.num_consumers
-            + self.num_recyclers
-            - 1
-        )
-
-        invalid_recycler_ids = {
-            name: recycler_id
-            for name, recycler_id
-            in self.recycler_name_to_id.items()
-            if not (
-                first_recycler_id
-                <= recycler_id
-                <= last_recycler_id
-            )
-        }
-
-        if invalid_recycler_ids:
-            raise ValueError(
-                "Recycler names were assigned IDs outside "
-                f"the recycler range: {invalid_recycler_ids}"
-            )
+        assert (
+            self.num_recyclers
+            == self.num_regular_recyclers + self.num_universal_waste_recyclers
+        ), "recycler facility count mismatch"
 
         self.num_producers = num_producers
         self.num_prod_n_recyc = (
@@ -883,6 +862,10 @@ class ABM_CE_PV(Model):
             valid_pcas = self.data[self.data['State'].isin(self.model_states)]['PCA'].unique().tolist()
         _pca_merged_dir = os.path.join(
             os.path.dirname(__file__), "PV_ICE", "TEMP", "PCA_merged")
+        # Old PV ICE per-PCA dataOut results live in the PCA directory (only the
+        # merged datain files are staged in PCA_merged).
+        _pca_dataout_dir = os.path.join(
+            os.path.dirname(__file__), "PV_ICE", "TEMP", "PCA")
         for pca in valid_pcas:
             # Merged datain file: Solar Futures (2010–2025) + ReEDS StdScen24
             # (2026+); used for installed capacity history (total_number_product).
@@ -893,13 +876,21 @@ class ABM_CE_PV(Model):
             # NOTE: old PV ICE results — used for product_average_wght baseline
             subset_df_init_cap_out = pd.read_csv(
                 os.path.join(
-                    _pca_merged_dir,
+                    _pca_dataout_dir,
                     f"dataOut_95-by-35.Adv_{pca}_.csv",
                 )
             )
             subset_df_init_cap_out['pca'] = pca
             all_pca_df_out = pd.concat([all_pca_df_out,
                                         subset_df_init_cap_out])
+        # Shared pre-2020 EoL waste baseline used by Recyclers and
+        # Refurbishers (original_recycling_volume / original_repairing_volume).
+        # Computed here from the in-memory, valid_pcas-filtered all_pca_df_out
+        # (NOT from a re-read of the all_pca_dataOut CSV) so that model_states
+        # filtering is respected.
+        _baseline_yearly_waste = all_pca_df_out[all_pca_df_out['year'] <= 2020]
+        self.original_eol_baseline_volume = float(
+            sum(_baseline_yearly_waste['Yearly_Sum_Power_atEOL'].tolist()))
         all_pca_df_in.to_csv('all_pca_datain_95-by-35.Adv.csv')
         all_pca_df_out.to_csv('all_pca_dataOut_95-by-35.Adv.csv')
 
@@ -1048,8 +1039,8 @@ class ABM_CE_PV(Model):
             pvice_mat_factor_copy['total_massperm2'].iloc[0]
         # NOTE: old PV ICE results — used only for product_average_wght baseline;
         # waste EOL values come from pvice_waste_eol_df (consolidated metric-ton file)
-        all_data_out_pca = pd.read_csv(
-            "all_pca_dataOut_95-by-35.Adv.csv", index_col=0)
+        # Use the in-memory frame: re-reading the shared CSV races with other runs.
+        all_data_out_pca = all_pca_df_out
         columns_to_expand = ['Yearly_Sum_Power_atEOL', 'Yearly_Sum_Area_atEOL']
         all_data_out_pca = transform_pca_timeseries_timestep(all_data_out_pca, self.timestep, filtered_columns=columns_to_expand)
         all_data_out_pca = all_data_out_pca.groupby(
@@ -1097,9 +1088,6 @@ class ABM_CE_PV(Model):
         random.shuffle(self.list_consumer_id)
         self.list_consumer_id_seed = list(range(self.num_consumers))
         random.shuffle(self.list_consumer_id_seed)
-        # Change recovery fractions and recycling costs depending on recycling
-        # process
-        self.recycling_process_change()
         self.product_growth = product_growth
         self.growth_threshold = growth_threshold
         # Initialize Regulator parameters
@@ -1196,22 +1184,12 @@ class ABM_CE_PV(Model):
         # Create agents, G nodes labels are equal to agents' unique_ID
         for node in self.G.nodes():
             if node < self.num_consumers:
-                a = Consumers(node, self, product_growth, failure_rate_alpha,
-                              perceived_behavioral_control, w_sn_eol,
-                              w_pbc_eol, w_a_eol, w_sn_reuse, w_pbc_reuse,
-                              w_a_reuse, None, hoarding_cost,
-                              used_product_substitution_rate,
-                              att_distrib_param_eol, att_distrib_param_reuse,
-                              max_storage, consumers_distribution,
-                              product_distribution)
+                a = Consumers(node, self, perceived_behavioral_control)
                 # Add the agent to the node
                 self.grid.place_agent(a, node)
                 self.agent_map[node] = a
             elif node < self.num_recyclers + self.num_consumers:
-                b = Recyclers(node, self, self.original_recycling_cost,
-                              self.recycling_costs_df,
-                              init_eol_rate,
-                              recycling_learning_shape_factor)
+                b = Recyclers(node, self, self.recycling_costs_df)
                 self.grid.place_agent(b, node)
                 self.agent_map[node] = b
             elif node < self.num_prod_n_recyc + self.num_consumers:
@@ -1220,11 +1198,7 @@ class ABM_CE_PV(Model):
                 self.agent_map[node] = c
             elif node < self.num_prod_n_recyc + self.num_consumers + \
                     self.num_refurbishers:
-                d = Refurbishers(node, self, original_repairing_cost,
-                                 init_eol_rate,
-                                 repairing_learning_shape_factor,
-                                 scndhand_mkt_pric_rate, refurbisher_margin,
-                                 max_storage)
+                d = Refurbishers(node, self, original_repairing_cost)
                 self.grid.place_agent(d, node)
                 self.agent_map[node] = d
             else:
@@ -1419,7 +1393,7 @@ class ABM_CE_PV(Model):
         """
         if network == "small-world":
             return nx.watts_strogatz_graph(nodes, node_degree, rewiring_prob,
-                                           seed=random.seed(self.seed))
+                                           seed=self.seed)
         elif network == "complete graph":
             return nx.complete_graph(nodes)
         if network == "random":
@@ -1461,31 +1435,6 @@ class ABM_CE_PV(Model):
         return [j * (1 - e**(-(((self.clock + (correction_year - z)) /
                                avg_lifetime[z])**failure_rate))).real
                 for (z, j) in enumerate(num_product)]
-
-    def recycling_process_change(self):
-        """
-        Compute changes to recycling parameters according to the
-        techno-economic analysis of the FRELP, ASU and hybrid recycling
-        processes from Heath et al. unpublished techno-economic analysis.
-        """
-        if self.recycling_process["frelp"]:
-            self.recovery_fractions = {
-                "Product": np.nan, "Aluminum": 0.994, "Glass": 0.98,
-                "Copper": 0.97, "Insulated cable": 1., "Silicon": 0.97,
-                "Silver": 0.94}
-            self.original_recycling_cost = [0.068, 0.068, 0.068]
-        elif self.recycling_process["asu"]:
-            self.recovery_fractions = {
-                "Product": np.nan, "Aluminum": 0.94, "Glass": 0.99,
-                "Copper": 0.83, "Insulated cable": 1., "Silicon": 0.90,
-                "Silver": 0.74}
-            self.original_recycling_cost = [0.153, 0.153, 0.153]
-        elif self.recycling_process["hybrid"]:
-            self.recovery_fractions = {
-                "Product": np.nan, "Aluminum": 0.994, "Glass": 0.98,
-                "Copper": 0.83, "Insulated cable": 1., "Silicon": 0.97,
-                "Silver": 0.74}
-            self.original_recycling_cost = [0.055, 0.055, 0.055]
 
     def average_mass_per_function_model(self, product_as_function):
         """
